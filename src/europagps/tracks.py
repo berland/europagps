@@ -19,7 +19,7 @@ FILENAME_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})(?:-(?P<part>[A-Z]))?(?:-(?P<desc>[^()]*))?\.gpx$"
 )
 BARE_AMP_RE = re.compile(rb"&(?!amp;|lt;|gt;|quot;|apos;|#)")
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 # Simplification tolerance in metres per level of detail; level 0 is the coarsest.
 LEVEL_TOLERANCES_M = (100.0, 20.0, 4.0, 0.0)  # 0 = all raw points
 EARTH_R = 6371008.8
@@ -29,13 +29,15 @@ log = logging.getLogger("uvicorn.error")
 @dataclass
 class Track:
     id: str
+    key: str  # cache key
     date: str
     year: int
     title: str
     distance_km: float
     points: int
     bbox: list[float]  # [south, west, north, east]
-    levels: list[list[list[float]]]  # per level: [[lat, lon], ...]
+    levels: int  # number of detail levels available on disk
+    coords: list[list[float]]  # coarsest level: [[lat, lon], ...]
 
 
 def parse_filename(name: str) -> tuple[str, str] | None:
@@ -104,16 +106,30 @@ def simplify(pts: np.ndarray, tolerance_m: float) -> np.ndarray:
     return pts[keep]
 
 
-def load_track(path: Path, cache_dir: Path | None) -> Track | None:
+def cache_key(path: Path) -> str:
+    st = path.stat()
+    key = f"{path.name}-{st.st_size}-{int(st.st_mtime)}-v{CACHE_VERSION}"
+    return re.sub(r"[^\w.-]", "_", key)
+
+
+def level_file(cache_dir: Path, key: str, level: int) -> Path:
+    return cache_dir / f"{key}.L{level}.json"
+
+
+def load_track(path: Path, cache_dir: Path) -> Track | None:
+    """Load a track, parsing the GPX file only if it is not cached.
+
+    The cache holds <key>.json (metadata + coarsest level) and one
+    <key>.L<n>.json per level, so finer levels can be served straight from disk.
+    """
     parsed = parse_filename(path.name)
     if parsed is None:
         return None
     date, title = parsed
-    st = path.stat()
-    key = f"{path.name}-{st.st_size}-{int(st.st_mtime)}-v{CACHE_VERSION}"
-    cache_file = cache_dir / (re.sub(r"[^\w.-]", "_", key) + ".json") if cache_dir else None
-    if cache_file and cache_file.exists():
-        return Track(**json.loads(cache_file.read_text()))
+    key = cache_key(path)
+    meta_file = cache_dir / f"{key}.json"
+    if meta_file.exists():
+        return Track(**json.loads(meta_file.read_text()))
 
     pts = read_points(path)
     if len(pts) == 0:
@@ -127,20 +143,27 @@ def load_track(path: Path, cache_dir: Path | None) -> Track | None:
     levels.reverse()
     track = Track(
         id=path.stem,
+        key=key,
         date=date,
         year=int(date[:4]),
         title=title,
         distance_km=round(distance_km(pts), 1),
         points=len(pts),
         bbox=[*pts.min(axis=0).round(5).tolist(), *pts.max(axis=0).round(5).tolist()],
-        levels=levels,
+        levels=len(levels),
+        coords=levels[0],
     )
-    if cache_file:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = cache_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(track), ensure_ascii=False))
-        tmp.replace(cache_file)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for n, coords in enumerate(levels):
+        _write_atomic(level_file(cache_dir, key, n), json.dumps(coords))
+    _write_atomic(meta_file, json.dumps(asdict(track), ensure_ascii=False))  # last: marks the entry complete
     return track
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
 
 
 def find_gpx_files(data_dir: Path) -> list[Path]:
@@ -151,8 +174,9 @@ def find_gpx_files(data_dir: Path) -> list[Path]:
 
 def load_all(
     data_dir: Path,
-    cache_dir: Path | None,
+    cache_dir: Path,
     progress: Callable[[int, int], None] | None = None,
+    known: dict[str, Track] | None = None,
 ) -> list[Track]:
     tracks = []
     files = find_gpx_files(data_dir)
@@ -162,7 +186,7 @@ def load_all(
             progress(i - 1, len(files))
         log.info("[%d/%d] %s", i, len(files), p.name)
         try:
-            t = load_track(p, cache_dir)
+            t = (known or {}).get(cache_key(p)) or load_track(p, cache_dir)
         except (ET.ParseError, ValueError) as exc:
             print(f"Skipping {p.name}: {exc}")
             continue

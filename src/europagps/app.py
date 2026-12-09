@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .tracks import Track, find_gpx_files, load_all
+from .tracks import Track, find_gpx_files, level_file, load_all
 
 STATIC = Path(__file__).parent / "static"
 
@@ -48,7 +48,9 @@ class TrackStore:
                 return self._tracks
             sig = self._current_signature()
             if force or sig != self._signature:
-                self._tracks = load_all(self.data_dir, self.cache_dir, self._progress)
+                self._tracks = load_all(
+                    self.data_dir, self.cache_dir, self._progress, {t.key: t for t in self._tracks}
+                )
                 self._signature = sig
                 self.ready = True
             self._checked = now
@@ -72,8 +74,7 @@ def create_app(data_dir: Path | None = None, cache_dir: Path | None = None) -> F
         data = []
         for t in store.get():
             d = asdict(t)
-            d["coords"] = d.pop("levels")[0]
-            d["levels"] = len(t.levels)
+            d.pop("key")
             data.append(d)
         return JSONResponse(data, headers={"Cache-Control": "no-cache"})
 
@@ -81,10 +82,19 @@ def create_app(data_dir: Path | None = None, cache_dir: Path | None = None) -> F
     def track_level(track_id: str, level: int):
         for t in store.get():
             if t.id == track_id:
-                if not 0 <= level < len(t.levels):
+                if not 0 <= level < t.levels:
                     raise HTTPException(404, "No such level")
-                return JSONResponse(t.levels[level], headers={"Cache-Control": "no-cache"})
+                return FileResponse(
+                    level_file(store.cache_dir, t.key, level),
+                    media_type="application/json",
+                    headers={"Cache-Control": "no-cache"},
+                )
         raise HTTPException(404, "No such track")
+
+    @app.get("/api/version")
+    def version():
+        tracks = store.get()
+        return {"version": f"{len(tracks)}-{hash(tuple((t.key) for t in tracks)) & 0xFFFFFFFF:x}"}
 
     @app.post("/api/reload")
     def reload():
